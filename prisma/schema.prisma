@@ -302,33 +302,39 @@ model Products {
 }
 
 model Variants {
-  VariantID  Int       @id @default(autoincrement())
-  ProductID  Int
-  SKU        String?
-  Weight     Float?
-  Size       String?
-  Color      String?
-  MRP        String?
-  SalePrice  Float?
-  Cost       Float?
-  ExpiryDate DateTime?
-  Status     String?
-  Unit       String?
-  ShelfID    Int
-  CreatedAt  DateTime  @default(now())
-  ImageURL   String?
-  IsActive   Boolean   @default(true)
-  ValidDays  Int?
+  VariantID        Int       @id @default(autoincrement())
+  ProductID        Int
+  SKU              String?
+  Weight           Float?
+  Size             String?
+  Color            String?
+  MRP              String?
+  SalePrice        Float?
+  Cost             Float?
+  ExpiryDate       DateTime?
+  Status           String?
+  Unit             String?
+  BaseUnit         String?   @default("PCS")
+  ConversionFactor Float?    @default(1)
+  ShelfID          Int
+  CreatedAt        DateTime  @default(now())
+  ImageURL         String?
+  Images           String?
+  IsActive         Boolean   @default(true)
+  ValidDays        Int?
 }
 
 model Stocks {
-  StockID      Int  @id @default(autoincrement())
-  StoreID      Int
-  VariantID    Int
-  ShelfID      Int
-  OnHandQty    Int?
-  ReservedQty  Int?
-  AvailableQty Int?
+  StockID          Int    @id @default(autoincrement())
+  StoreID          Int
+  VariantID        Int
+  ShelfID          Int
+  OnHandQty        Int?
+  ReservedQty      Int?
+  AvailableQty     Int?
+  BaseOnHandQty    Float?
+  BaseReservedQty  Float?
+  BaseAvailableQty Float?
 }
 
 model StockMovements {
@@ -439,7 +445,7 @@ model CartItems {
 }
 
 model Orders {
-  OrderID              Int      @id @default(autoincrement())
+  OrderID              Int       @id @default(autoincrement())
   CustomerID           Int
   StoreID              Int
   AddressID            Int
@@ -450,10 +456,25 @@ model Orders {
   DeliveryFee          Float?
   FinalAmount          Float?
   Status               String?
+  OrderType            String?   @default("NORMAL")
   PaymentStatus        String?
   PaymentMethod        String?
   DeliveryTimeEstimate String?
-  CreatedAt            DateTime @default(now())
+  PickerStaffID        Int?
+  PickerUserID         Int?
+  RiderID              Int?
+  RiderUserID          Int?
+  AssignmentMode       String?   @default("MANUAL")
+  AssignedAt           DateTime?
+  PickerAcceptedAt     DateTime?
+  BinPlacedAt          DateTime?
+  DispatchBinID        String?
+  RiderAcceptedAt      DateTime?
+  ArrivedAtCustomerAt  DateTime?
+  DeliveredAt          DateTime?
+  DeliveryCode         String?
+  Notes                String?
+  CreatedAt            DateTime  @default(now())
 }
 
 model OrderItems {
@@ -501,13 +522,24 @@ model Coupons {
 }
 
 model OrderReturns {
-  ReturnID          Int      @id @default(autoincrement())
+  ReturnID          Int       @id @default(autoincrement())
   OrderID           Int
   CustomerID        Int
+  StoreID           Int?
   Reason            String?
+  ResolutionType    String?
   TotalRefundAmount Float?
   Status            String?
-  CreatedAt         DateTime @default(now())
+  PickerStaffID     Int?
+  PickerUserID      Int?
+  RiderID           Int?
+  RiderUserID       Int?
+  AssignmentMode    String?   @default("MANUAL")
+  AssignedAt        DateTime?
+  PickupCode        String?
+  DispatchBinID     String?
+  Notes             String?
+  CreatedAt         DateTime  @default(now())
 }
 
 model OrderReturnItems {
@@ -531,12 +563,15 @@ model ReturnShelfLogs {
 }
 
 model PickLists {
-  PickListID Int      @id @default(autoincrement())
-  OrderID    Int
-  StoreID    Int
-  StaffID    Int
-  Status     String?
-  CreatedAt  DateTime @default(now())
+  PickListID      Int       @id @default(autoincrement())
+  OrderID         Int
+  StoreID         Int
+  StaffID         Int
+  Status          String?
+  DispatchBinCode String?
+  AcceptedAt      DateTime?
+  BinPlacedAt     DateTime?
+  CreatedAt       DateTime  @default(now())
 }
 
 model PickListItems {
@@ -546,6 +581,7 @@ model PickListItems {
   ShelfID    Int
   QtyToPick  Int?
   QtyPicked  Int?
+  BinScanned Boolean @default(false)
   Status     String?
 }
 
@@ -834,5 +870,78 @@ model StaffPayouts {
   Notes         String?
   CreatedAt     DateTime  @default(now())
   UpdatedAt     DateTime  @updatedAt
+}
+
+model CustomerWallets {
+  WalletID    Int      @id @default(autoincrement())
+  CustomerID  Int      @unique
+  Balance     Float    @default(0)
+  Currency    String   @default("INR")
+  UpdatedAt   DateTime @updatedAt
+}
+
+model CustomerWalletLedger {
+  LedgerID     Int      @id @default(autoincrement())
+  WalletID     Int
+  CustomerID   Int
+  Type         String
+  Amount       Float
+  BalanceAfter Float
+  Description  String?
+  ReferenceID  String?
+  CreatedAt    DateTime @default(now())
+}
+
+model ReplacementRequests {
+  ReplacementID      Int       @id @default(autoincrement())
+  OrderID            Int
+  OrderItemID        Int
+  VariantID          Int
+  CustomerID         Int
+  WarehouseID        Int
+  Reason             String
+  PhotoProofURL      String?
+  ResolutionType     String
+  ReplacementOrderID Int?
+  RefundAmount       Float?
+  Status             String    @default("PENDING")
+  PickerStaffID      Int?
+  PickerUserID       Int?
+  RiderID            Int?
+  RiderUserID        Int?
+  AssignmentMode     String?   @default("MANUAL")
+  AdminNotes         String?
+  CreatedAt          DateTime  @default(now())
+}
+
+model SupportTickets {
+  TicketID    Int      @id @default(autoincrement())
+  CustomerID  Int
+  OrderID     Int?
+  Category    String
+  Subject     String
+  Message     String
+  Status      String   @default("OPEN")
+  Resolution  String?
+  CreatedAt   DateTime @default(now())
+}
+
+model CustomerNotifications {
+  NotificationID Int      @id @default(autoincrement())
+  CustomerID     Int?
+  WarehouseID    Int?
+  Type           String
+  Title          String
+  Message        String
+  TargetRoute    String?
+  IsRead         Boolean  @default(false)
+  CreatedAt      DateTime @default(now())
+}
+
+model AppSettings {
+  Key       String   @id
+  Value     String
+  UpdatedBy Int?
+  UpdatedAt DateTime @updatedAt
 }
 

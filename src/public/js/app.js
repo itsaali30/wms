@@ -48,6 +48,7 @@ const app = createApp({
       return `${m}:${s}`;
     });
     const showCameraModal = ref(false);
+    const cameraScanMode = ref('item'); // 'bin' | 'item' | 'dispatch'
     let html5QrCode = null;
     let cameraTargetItem = null;
 
@@ -55,7 +56,25 @@ const app = createApp({
     const pickerMode = ref('outbound');
     const pickerTask = ref(null);
     const scanInputs = reactive({});
+    const binScanInput = ref('');
+    const dispatchBinScanInput = ref('');
+    const showOrderNotificationModal = ref(false);
+    const showOrderCompletedModal = ref(false);
+    const isProcessingOrderAction = ref(false);
+    const pickerAcceptCountdown = ref(20);
+    let pickerAcceptTimer = null;
+    let pickerPollingInterval = null;
     const returnPickList = ref([]);
+
+    const currentPickItemIndex = computed(() => {
+      if (!pickerTask.value || !pickerTask.value.items) return -1;
+      return pickerTask.value.items.findIndex((it) => (it.qtyPicked || 0) < (it.qtyToPick || 1));
+    });
+
+    const currentPickItem = computed(() => {
+      if (currentPickItemIndex.value < 0) return null;
+      return pickerTask.value.items[currentPickItemIndex.value] || null;
+    });
 
     // 2. Put-away State
     const putterTab = ref('dock');
@@ -363,8 +382,10 @@ const app = createApp({
 
         // Real-time Order Assignment to Picker
         socket.on('order:assigned', (data) => {
-          showToast(`⚡ Order #${data.orderId} auto-assigned!`, 'success');
-          fetchPickerTask();
+          if (shouldShowPickerPopups() && !showOrderCompletedModal.value) {
+            showToast(`🔔 New Consumer Order #${data.orderId} arrived!`, 'success');
+            fetchPickerTask();
+          }
         });
 
         // Packer notification
@@ -537,6 +558,10 @@ const app = createApp({
       user.value = {};
       duty.duty = 'OFF';
       duty.onBreak = false;
+      pickerTask.value = null;
+      completedPickHandover.value = null;
+      showOrderNotificationModal.value = false;
+      showOrderCompletedModal.value = false;
       activeWorkflowStep.value = 'step1';
       authMode.value = 'login';
       syncRouteHash();
@@ -803,6 +828,9 @@ const app = createApp({
           activeWorkflowStep.value = 'step4';
           dashboardSegment.value = 'tasks';
           syncRouteHash();
+          if (canAccess('picker')) {
+            await fetchPickerTask();
+          }
         } else {
           showToast(res.message || 'Invalid approval code', 'error');
         }
@@ -881,6 +909,7 @@ const app = createApp({
           duty.onBreak = false;
           stopBreakTimer();
           showToast('✅ Break Ended. Duty resumed!', 'success');
+          if (canAccess('picker')) fetchPickerTask();
         }
       } catch (err) {
         showToast('Error resuming duty: ' + err.message, 'error');
@@ -995,10 +1024,54 @@ const app = createApp({
     // =========================================================
     // 1. PICKER WORKFLOWS
     // =========================================================
+    function shouldShowPickerPopups() {
+      return isLoggedIn.value && duty.duty === 'ON' && !duty.onBreak && canAccess('picker');
+    }
+
+    function focusPickerScanInput() {
+      nextTick(() => {
+        if (!pickerTask.value || pickerTask.value.status === 'ASSIGNED') return;
+        if (currentPickItem.value) {
+          const id = currentPickItem.value.binScanned ? 'itemScanInputEl' : 'binScanInputEl';
+          const el = document.getElementById(id);
+          if (el) el.focus();
+        } else if (pickerTask.value.dispatchBinCode) {
+          const el = document.getElementById('dispatchBinScanInputEl');
+          if (el) el.focus();
+        }
+      });
+    }
+
+    function stopPickerAcceptTimer() {
+      if (pickerAcceptTimer) {
+        clearInterval(pickerAcceptTimer);
+        pickerAcceptTimer = null;
+      }
+    }
+
+    function startPickerAcceptTimer() {
+      stopPickerAcceptTimer();
+      // Keep notification open until picker explicitly clicks Accept or Reject
+    }
+
     async function fetchPickerTask() {
       try {
         const res = await API.request('/api/picker/active-task');
         pickerTask.value = res.activeTask || null;
+        if (pickerTask.value && pickerTask.value.status === 'ASSIGNED') {
+          if (shouldShowPickerPopups() && !showOrderCompletedModal.value) {
+            if (!showOrderNotificationModal.value) {
+              API.playBeep(true);
+            }
+            showOrderNotificationModal.value = true;
+          }
+        } else {
+          showOrderNotificationModal.value = false;
+          stopPickerAcceptTimer();
+          if (activeWorkflowStep.value === 'active_task' && currentTab.value === 'picker') {
+            focusPickerScanInput();
+          }
+        }
         if (pickerMode.value === 'returns') {
           fetchReturnTasks();
         }
@@ -1007,10 +1080,89 @@ const app = createApp({
       }
     }
 
+    async function acceptPickerTask(autoAccepted = false) {
+      if (!pickerTask.value || isProcessingOrderAction.value) return;
+      isProcessingOrderAction.value = true;
+      stopPickerAcceptTimer();
+      try {
+        const res = await API.request('/api/picker/accept-task', {
+          method: 'POST',
+          body: JSON.stringify({
+            pickListId: pickerTask.value.pickListId,
+            autoAccepted
+          })
+        });
+        if (res.success && res.activeTask) {
+          pickerTask.value = res.activeTask;
+          showOrderNotificationModal.value = false;
+          currentTab.value = 'picker';
+          pickerMode.value = 'outbound';
+          activeWorkflowStep.value = 'active_task';
+          bottomNav.value = 'tasks';
+          syncRouteHash();
+          showToast('✅ Order Accepted! Stock item bin scan karein.', 'success');
+          focusPickerScanInput();
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        isProcessingOrderAction.value = false;
+      }
+    }
+
+    async function passPickerTask() {
+      if (!pickerTask.value || isProcessingOrderAction.value) return;
+      isProcessingOrderAction.value = true;
+      stopPickerAcceptTimer();
+      try {
+        const res = await API.request('/api/picker/reject-task', {
+          method: 'POST',
+          body: JSON.stringify({ pickListId: pickerTask.value.pickListId })
+        });
+        showToast(res.message || 'Order rejected.', 'info');
+        showOrderNotificationModal.value = false;
+        pickerTask.value = null;
+      } catch (err) {
+        showToast(err.message, 'error');
+      } finally {
+        isProcessingOrderAction.value = false;
+      }
+    }
+
+    async function rejectPickerTask() {
+      await passPickerTask();
+    }
+
+    async function scanCurrentBin() {
+      const item = currentPickItem.value;
+      if (!item) return;
+      if (!binScanInput.value) {
+        showToast('Please scan stock item bin location first', 'error');
+        return;
+      }
+      try {
+        const res = await API.request('/api/picker/scan-bin', {
+          method: 'POST',
+          body: JSON.stringify({
+            itemId: item.itemId,
+            scannedBin: binScanInput.value
+          })
+        });
+        if (res.success) {
+          showToast(res.message, 'success');
+          binScanInput.value = '';
+          await fetchPickerTask();
+          focusPickerScanInput();
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
     async function scanPickItem(item) {
       const code = scanInputs[item.itemId];
       if (!code) {
-        showToast('Please enter or scan barcode', 'error');
+        showToast('Please enter or scan item barcode', 'error');
         return;
       }
 
@@ -1027,43 +1179,88 @@ const app = createApp({
         if (res.success && res.matched) {
           showToast(res.message, 'success');
           scanInputs[item.itemId] = '';
-          fetchPickerTask();
+          await fetchPickerTask();
+          focusPickerScanInput();
         }
       } catch (err) {
         showToast(err.message, 'error');
       }
     }
 
-    async function completePickOrder() {
+    async function requestDispatchBin() {
       if (!pickerTask.value) return;
       try {
-        const orderId = pickerTask.value.orderId;
-        const pickListId = pickerTask.value.pickListId;
-        const totalItems = pickerTask.value.totalItems || pickerTask.value.items?.length || 1;
-
-        const res = await API.request('/api/picker/complete-pick', {
+        const res = await API.request('/api/picker/request-dispatch-bin', {
           method: 'POST',
-          body: JSON.stringify({ pickListId })
+          body: JSON.stringify({ pickListId: pickerTask.value.pickListId })
         });
-
         if (res.success) {
           showToast(res.message, 'success');
-          completedPickHandover.value = {
-            orderId,
-            pickListId,
-            handoverBay: 'BAY-0' + ((orderId % 3) + 1),
-            totalItems,
-            time: new Date().toLocaleTimeString(),
-            handoverCode: `HO-ORD-${orderId}`
-          };
-          pickerTask.value = null;
-          fetchWalletSummary();
-          // Trigger next task fetch
-          setTimeout(fetchPickerTask, 1200);
+          dispatchBinScanInput.value = '';
+          await fetchPickerTask();
+          focusPickerScanInput();
         }
       } catch (err) {
         showToast(err.message, 'error');
       }
+    }
+
+    async function confirmDispatchBinPlaced() {
+      if (!pickerTask.value || !dispatchBinScanInput.value) {
+        showToast('Please scan the Dispatch Bin ID', 'error');
+        return;
+      }
+      try {
+        const orderId = pickerTask.value.orderId;
+        const orderNo = pickerTask.value.orderNo || `ALIF-${String(orderId).padStart(5, '0')}`;
+        const pickListId = pickerTask.value.pickListId;
+        const totalItems = pickerTask.value.totalItems || pickerTask.value.items?.length || 1;
+        const res = await API.request('/api/picker/confirm-bin-placed', {
+          method: 'POST',
+          body: JSON.stringify({
+            pickListId,
+            scannedBinId: dispatchBinScanInput.value
+          })
+        });
+        if (res.success) {
+          showToast(res.message, 'success');
+          completedPickHandover.value = {
+            orderId,
+            orderNo,
+            pickListId,
+            handoverBay: res.dispatchBinCode,
+            totalItems,
+            riderAssigned: res.riderAssigned,
+            riderName: res.riderName || null,
+            time: new Date().toLocaleTimeString(),
+            handoverCode: `HO-ORD-${orderId}`
+          };
+          dispatchBinScanInput.value = '';
+          pickerTask.value = null;
+          showOrderCompletedModal.value = true;
+          fetchWalletSummary();
+        }
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    }
+
+    async function confirmOrderCompletedReadyNext() {
+      showOrderCompletedModal.value = false;
+      completedPickHandover.value = null;
+      currentTab.value = 'picker';
+      pickerMode.value = 'outbound';
+      activeWorkflowStep.value = 'active_task';
+      bottomNav.value = 'tasks';
+      syncRouteHash();
+      await fetchPickerTask();
+      if (!pickerTask.value) {
+        showToast('✅ Ready for next consumer order! Order aate hi popup aayega.', 'info');
+      }
+    }
+
+    async function completePickOrder() {
+      await requestDispatchBin();
     }
 
     async function fetchReturnTasks() {
@@ -1549,8 +1746,10 @@ const app = createApp({
 
     // Load content for active tab
     function loadTabContent() {
-      if (currentTab.value === 'picker') fetchPickerTask();
-      else if (currentTab.value === 'putter') fetchPutawayTasks();
+      if (canAccess('picker') && duty.duty === 'ON' && !duty.onBreak) {
+        fetchPickerTask();
+      }
+      if (currentTab.value === 'putter') fetchPutawayTasks();
       else if (currentTab.value === 'inward') fetchPurchaseOrders();
       else if (currentTab.value === 'packer') fetchPackerOrders();
       else if (currentTab.value === 'transfer') fetchTransferData();
@@ -1562,9 +1761,15 @@ const app = createApp({
       } else if (currentTab.value === 'audit') fetchAuditLogs();
     }
 
-    // Camera Scanner Handling
-    function openCameraScanner(item) {
-      cameraTargetItem = item;
+    // Camera Scanner Handling ('bin' | 'item' | 'dispatch')
+    function openCameraScanner(modeOrItem, item = null) {
+      if (typeof modeOrItem === 'string') {
+        cameraScanMode.value = modeOrItem;
+        cameraTargetItem = item;
+      } else {
+        cameraScanMode.value = 'item';
+        cameraTargetItem = modeOrItem;
+      }
       showCameraModal.value = true;
       nextTick(() => {
         try {
@@ -1573,10 +1778,18 @@ const app = createApp({
             { facingMode: 'environment' },
             { fps: 10, qrbox: { width: 250, height: 180 } },
             (decodedText) => {
-              if (cameraTargetItem) {
-                scanInputs[cameraTargetItem.itemId] = decodedText;
-                closeCameraScanner();
-                scanPickItem(cameraTargetItem);
+              const mode = cameraScanMode.value;
+              const target = cameraTargetItem;
+              closeCameraScanner();
+              if (mode === 'bin') {
+                binScanInput.value = decodedText;
+                scanCurrentBin();
+              } else if (mode === 'dispatch') {
+                dispatchBinScanInput.value = decodedText;
+                confirmDispatchBinPlaced();
+              } else if (target) {
+                scanInputs[target.itemId] = decodedText;
+                scanPickItem(target);
               }
             },
             () => {}
@@ -1600,6 +1813,10 @@ const app = createApp({
     let barcodeBuffer = '';
     let lastKeyTime = 0;
     window.addEventListener('keydown', (e) => {
+      const activeTag = document.activeElement?.tagName;
+      if (activeTag && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeTag)) {
+        return;
+      }
       // If hardware scanner fires keypresses fast (<40ms)
       const now = Date.now();
       if (e.key === 'Enter') {
@@ -1610,10 +1827,17 @@ const app = createApp({
           API.playBeep(true);
           // If in picker view, try matching top item
           if (currentTab.value === 'picker' && pickerTask.value) {
-            const firstUnpicked = pickerTask.value.items.find(i => i.status !== 'PICKED');
-            if (firstUnpicked) {
-              scanInputs[firstUnpicked.itemId] = scanned;
-              scanPickItem(firstUnpicked);
+            if (currentPickItem.value) {
+              if (!currentPickItem.value.binScanned) {
+                binScanInput.value = scanned;
+                scanCurrentBin();
+              } else {
+                scanInputs[currentPickItem.value.itemId] = scanned;
+                scanPickItem(currentPickItem.value);
+              }
+            } else if (pickerTask.value.dispatchBinCode) {
+              dispatchBinScanInput.value = scanned;
+              confirmDispatchBinPlaced();
             }
           }
         }
@@ -1872,6 +2096,11 @@ const app = createApp({
       initWebSocket();
       checkAuth();
       window.addEventListener('hashchange', handleRouteAccess);
+      pickerPollingInterval = setInterval(() => {
+        if (shouldShowPickerPopups() && !pickerTask.value && !showOrderCompletedModal.value && !showOrderNotificationModal.value) {
+          fetchPickerTask();
+        }
+      }, 6000);
     });
 
     return {
@@ -1921,9 +2150,18 @@ const app = createApp({
       punchInForm,
       selfiePreview,
       showCameraModal,
+      cameraScanMode,
       pickerMode,
       pickerTask,
       scanInputs,
+      binScanInput,
+      dispatchBinScanInput,
+      showOrderNotificationModal,
+      showOrderCompletedModal,
+      isProcessingOrderAction,
+      pickerAcceptCountdown,
+      currentPickItem,
+      currentPickItemIndex,
       returnPickList,
       putterTab,
       putawayTasks,
@@ -1981,8 +2219,16 @@ const app = createApp({
       toggleBreak,
       toggleDuty,
       fetchPickerTask,
+      acceptPickerTask,
+      passPickerTask,
+      rejectPickerTask,
+      confirmOrderCompletedReadyNext,
+      scanCurrentBin,
       scanPickItem,
+      requestDispatchBin,
+      confirmDispatchBinPlaced,
       completePickOrder,
+      fetchReturnTasks,
       confirmReturnPick,
       verifyPutawayBin,
       confirmPutawayPlacement,

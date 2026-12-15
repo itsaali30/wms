@@ -3,7 +3,7 @@ const router = express.Router();
 const prisma = require('../config/db');
 const { authenticateToken, requireRoles } = require('../middleware/auth');
 const { logAudit } = require('../config/audit');
-const { emitWarehouseEvent } = require('../config/kafka');
+const { emitWarehouseEvent, publishOrderStatusEvent } = require('../config/kafka');
 const { emitToRole } = require('../services/socket.service');
 
 router.use(authenticateToken);
@@ -176,6 +176,16 @@ router.post('/seal-bag', async (req, res) => {
       handoverBay: targetBay,
       packerId: req.user.userId,
       summary: `Order #${order.OrderID} sealed [${sealBarcode}] and moved to ${targetBay}`
+    });
+
+    await publishOrderStatusEvent({
+      orderId: order.OrderID,
+      stage: 'PACKED',
+      stageIndex: 1,
+      statusLabel: 'Order Packed & Sealed',
+      dispatchBinId: targetBay,
+      countdownSeconds: 430,
+      note: `Order sealed [${sealBarcode}] at ${targetBay}`
     });
 
     // Notify Rider and Manager

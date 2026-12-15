@@ -172,6 +172,12 @@ router.post('/login', async (req, res) => {
       });
     }
 
+    // Mark user online and update LastActiveAt so auto-assign prioritizes newly logged-in pickers
+    await prisma.users.update({
+      where: { UserID: user.UserID },
+      data: { IsOnline: true, LastActiveAt: new Date() }
+    }).catch(() => {});
+
     // Get current duty status from cache
     const dutyData = await cache.get(`wms:duty:${user.UserID}`);
     const duty = dutyData ? (typeof dutyData === 'string' ? JSON.parse(dutyData) : dutyData) : {
@@ -180,6 +186,10 @@ router.post('/login', async (req, res) => {
       slot: null,
       punchInTime: null
     };
+
+    if (String(user.Role || '').toLowerCase() === 'picker') {
+      setTimeout(() => triggerAutoAssignment(staff.StoreID || 1), 300);
+    }
 
     res.json({
       success: true,
@@ -446,6 +456,12 @@ router.post('/verify-duty-code', authenticateToken, async (req, res) => {
       details: { code: cleanCode, time: timeStr }
     });
 
+    // Mark user online and update LastActiveAt
+    await prisma.users.update({
+      where: { UserID: req.user.userId },
+      data: { IsOnline: true, LastActiveAt: now }
+    }).catch(() => {});
+
     // Notify Manager
     emitToRole('manager', 'wms:duty_status_change', {
       userId: req.user.userId,
@@ -455,8 +471,8 @@ router.post('/verify-duty-code', authenticateToken, async (req, res) => {
     });
 
     // If picker, auto-assign pending orders immediately!
-    if (req.user.role === 'picker') {
-      setTimeout(() => triggerAutoAssignment(staff?.StoreID || 1), 500);
+    if (String(req.user.role || '').toLowerCase() === 'picker') {
+      await triggerAutoAssignment(staff?.StoreID || 1).catch(() => {});
     }
 
     res.json({
@@ -520,6 +536,10 @@ router.post('/punch-out', authenticateToken, async (req, res) => {
       punchOutTime: timeStr
     };
     await cache.set(`wms:duty:${req.user.userId}`, dutyState, 86400);
+    await prisma.users.update({
+      where: { UserID: req.user.userId },
+      data: { IsOnline: false }
+    }).catch(() => {});
 
     await logAudit({
       userId: req.user.userId,

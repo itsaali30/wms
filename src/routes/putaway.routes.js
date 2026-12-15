@@ -5,6 +5,7 @@ const { authenticateToken, requireRoles } = require('../middleware/auth');
 const { logAudit } = require('../config/audit');
 const { emitWarehouseEvent } = require('../config/kafka');
 const { emitToRole } = require('../services/socket.service');
+const { getVariantUom, syncShelfPoolStocks } = require('../services/uomStock');
 
 router.use(authenticateToken);
 router.use(requireRoles('putter', 'staging', 'manager', 'superadmin', 'admin', 'picker', 'incharge'));
@@ -222,46 +223,28 @@ router.post('/execute', async (req, res) => {
     const fromShelfRecord = await prisma.shelves.findUnique({ where: { ShelfID: sourceStock.ShelfID } });
     const fromShelfCode = fromShelfRecord?.ShelfCode || 'FL01';
 
+    const { baseUnit, conversionFactor } = getVariantUom(v);
+    const baseMoveQty = qty * conversionFactor;
+
     const result = await prisma.$transaction(async (tx) => {
-      // 1. Deduct from source floor stock
-      await tx.stocks.update({
-        where: { StockID: sourceStock.StockID },
-        data: {
-          OnHandQty: sourceStock.OnHandQty - qty,
-          AvailableQty: Math.max(0, (sourceStock.AvailableQty || sourceStock.OnHandQty) - qty)
-        }
+      // 1. Deduct from source floor stock pool (syncs compatible UOM variants)
+      await syncShelfPoolStocks(tx, {
+        productId: v.ProductID,
+        baseUnit,
+        storeId: sourceStock.StoreID,
+        shelfId: sourceStock.ShelfID,
+        baseOnHandDelta: -baseMoveQty
       });
 
-      // 2. Add / Upsert into target shelf stock
-      const existingTargetStock = await tx.stocks.findFirst({
-        where: {
-          StoreID: targetShelf.StoreID,
-          ShelfID: targetShelf.ShelfID,
-          VariantID: parseInt(variantId)
-        }
+      // 2. Add / Upsert into target shelf stock pool (syncs compatible UOM variants)
+      const updatedTargetRows = await syncShelfPoolStocks(tx, {
+        productId: v.ProductID,
+        baseUnit,
+        storeId: targetShelf.StoreID,
+        shelfId: targetShelf.ShelfID,
+        baseOnHandDelta: baseMoveQty
       });
-
-      let updatedTargetStock;
-      if (existingTargetStock) {
-        updatedTargetStock = await tx.stocks.update({
-          where: { StockID: existingTargetStock.StockID },
-          data: {
-            OnHandQty: (existingTargetStock.OnHandQty || 0) + qty,
-            AvailableQty: (existingTargetStock.AvailableQty || 0) + qty
-          }
-        });
-      } else {
-        updatedTargetStock = await tx.stocks.create({
-          data: {
-            StoreID: targetShelf.StoreID,
-            ShelfID: targetShelf.ShelfID,
-            VariantID: parseInt(variantId),
-            OnHandQty: qty,
-            AvailableQty: qty,
-            ReservedQty: 0
-          }
-        });
-      }
+      const updatedTargetStock = updatedTargetRows.find((r) => r.VariantID === parseInt(variantId)) || updatedTargetRows[0];
 
       // 3. Record in StockMovements
       const movement = await tx.stockMovements.create({
