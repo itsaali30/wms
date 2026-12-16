@@ -16,6 +16,7 @@ model Warehouses {
   Contact     String?
   Type        String?
   Status      String?
+  RadiusKm    Float?   @default(3.1)
   CreatedAt   DateTime @default(now())
   UpdatedAt   DateTime @updatedAt
   Stores      Stores[]
